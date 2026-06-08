@@ -20,6 +20,8 @@ MODDIR="/lib/modules/${KVER}"
 MODPATH="${MODDIR}/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
 MODSRC=""
 BUILDDIR="/tmp/bc250-40cu-build"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CONF40="/etc/modprobe.d/bc250-40cu.conf"
 BACKUP_SUFFIX=".bc250-backup-$(date +%Y%m%d)"
 BC250_PCI_ID="13fe"
@@ -95,6 +97,7 @@ check_deps() {
     command -v gcc  >/dev/null 2>&1 || missing="${missing} gcc"
     command -v make >/dev/null 2>&1 || missing="${missing} make"
     command -v zstd >/dev/null 2>&1 || missing="${missing} zstd"
+    command -v xz   >/dev/null 2>&1 || missing="${missing} xz"
     if [ ! -d "${MODDIR}/build" ]; then
         missing="${missing} linux-headers-${KVER}"
     fi
@@ -106,6 +109,8 @@ check_deps() {
 find_source() {
     local d
     for d in \
+        "${REPO_DIR}/fedora-kernel-src" \
+        "${REPO_DIR}/linux-${KVER%%-*}" \
         "/usr/src/linux-source-${KVER%%-*}" \
         "/usr/src/linux-source-${KVER%%+*}" \
         "/usr/src/linux-${KVER}" \
@@ -196,7 +201,7 @@ patch_source() {
     { print }
     ' "$gfx" > "${gfx}.new"
 
-    if grep -q 'bc250-cc-clear' "${gfx}.new"; then
+    if grep -q 'bc250_cc_write_mode' "${gfx}.new" && grep -q 'bc250-40cu-enable' "${gfx}.new"; then
         mv "${gfx}.new" "$gfx"
         rm -f "$cc_file"
         info "Patch applied successfully."
@@ -217,7 +222,7 @@ build_module() {
     local built="${amdgpu_dir}/amdgpu.ko"
     [ -f "$built" ] || die "Build failed - amdgpu.ko not produced"
 
-    if ! strings "$built" | grep -q 'bc250_cc_write_mode'; then
+    if ! grep -a -q 'bc250_cc_write_mode' "$built"; then
         die "Built module missing bc250_cc_write_mode - patch failed"
     fi
 
@@ -231,6 +236,8 @@ install_module() {
 
     if [ -f "${target}.zst" ]; then
         target="${target}.zst"
+    elif [ -f "${target}.xz" ]; then
+        target="${target}.xz"
     elif [ ! -f "$target" ]; then
         target="${target}.zst"
     fi
@@ -243,6 +250,9 @@ install_module() {
     if [ "${target%.zst}" != "$target" ]; then
         info "Compressing and installing module..."
         zstd -f "$built" -o "$target"
+    elif [ "${target%.xz}" != "$target" ]; then
+        info "Compressing and installing module..."
+        xz -f -c "$built" > "$target"
     else
         cp "$built" "$target"
     fi
@@ -257,7 +267,7 @@ do_build() {
     find_source
     patch_source
     local built
-    built="$(build_module)"
+    built="$(build_module | tail -1)"
     install_module "$built"
     echo ""
     info "Done! Patched amdgpu module installed."
@@ -267,7 +277,7 @@ do_build() {
 do_enable() {
     printf '# BC-250 40 CU re-enablement\noptions amdgpu bc250_cc_write_mode=3\n' > "$CONF40"
     info "40 CU mode configured in ${CONF40}"
-    if ! modinfo amdgpu 2>/dev/null | grep -q 'bc250_cc_write_mode'; then
+    if ! modinfo amdgpu 2>/dev/null | grep 'bc250_cc_write_mode' >/dev/null; then
         warn "Patched module not detected. Run: sudo $0 build"
         rm -f "$CONF40"
         exit 1
@@ -287,6 +297,7 @@ do_disable() {
 do_restore() {
     local target="${MODPATH}"
     if [ -f "${target}.zst" ]; then target="${target}.zst"; fi
+    if [ -f "${target}.xz" ]; then target="${target}.xz"; fi
     local backup
     backup="$(ls -1 "${target}.bc250-backup-"* 2>/dev/null | head -1)"
     [ -n "$backup" ] || die "No backup found"

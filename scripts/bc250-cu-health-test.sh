@@ -65,8 +65,10 @@ disable_cu_for_target() {
 		if [ "$se" -eq "$tse" ] && [ "$sh" -eq "$tsh" ] && [ "$wgp" -eq "$twgp" ]; then
 			continue
 		fi
-		out+=("$se.$sh.$((wgp * 2))")
-		out+=("$se.$sh.$((wgp * 2 + 1))")
+		# gfx10 disable_cu is applied at WGP granularity and the 3rd field is the
+		# WGP index (0-4), per the README (e.g. 1.0.3 = WGP3). Emit the WGP index,
+		# NOT cu*2/cu*2+1 (which the kernel would misread as WGP 0-9 -> wrong mask).
+		out+=("$se.$sh.$wgp")
 	done
 	IFS=,
 	echo "${out[*]}"
@@ -113,6 +115,11 @@ After=multi-user.target
 
 [Service]
 Type=oneshot
+# The verifier at 2 active CUs runs far longer than Fedora's DefaultTimeoutStartSec
+# (45s); without this, systemd SIGTERM/SIGABRTs the service mid-run and the campaign
+# stalls. A reboot-driving oneshot must have no start/stop timeout.
+TimeoutStartSec=infinity
+TimeoutStopSec=infinity
 ExecStart=/bin/bash $self resume
 StandardOutput=journal+console
 StandardError=journal+console

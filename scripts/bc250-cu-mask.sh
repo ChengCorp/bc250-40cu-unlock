@@ -20,9 +20,10 @@ Examples:
   $0 --bad-cu 1.0.6,1.0.7 --install
 
 Output modprobe config:
-  options amdgpu bc250_cc_write_mode=3 disable_cu=SE.SH.CU,...
+  options amdgpu bc250_cc_write_mode=3 disable_cu=SE.SH.WGP,...
 
-WGP is the hardware disable granularity. Each bad WGP expands to both CUs.
+gfx10 disables at WGP granularity: the 3rd field is the WGP index (0-4); each
+masked WGP removes its 2 CUs. (--bad takes WGP indices; --bad-cu takes CU indices.)
 EOF
 }
 
@@ -74,11 +75,17 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "${#BAD_ITEMS[@]}" -eq 0 ] && [ -f "$RESULTS" ]; then
+	_err=0
 	while IFS=$'\t' read -r idx se sh wgp status rest; do
 		case "$idx" in ""|\#*) continue ;; esac
-		[ "$status" = "FAIL" ] || continue
+		# Conservative: keep a harvested WGP enabled ONLY on an explicit PASS.
+		# FAIL (defective) and ERROR/anything-else (untested/invalid) get masked,
+		# so unverified silicon is never auto-enabled.
+		[ "$status" = "PASS" ] && continue
+		[ "$status" = "ERROR" ] && _err=$((_err + 1))
 		BAD_ITEMS+=("$se.$sh.$wgp")
 	done <"$RESULTS"
+	[ "$_err" -eq 0 ] || echo "WARNING: $_err WGP(s) had status=ERROR (untested) — masking them conservatively; re-test to recover those CUs." >&2
 fi
 
 declare -A seen_wgp=()
@@ -95,13 +102,13 @@ for item in "${BAD_ITEMS[@]}"; do
 		seen_wgp[$key]=1
 		bad_wgps+=("$key")
 	fi
-	for cu in $((wgp * 2)) $((wgp * 2 + 1)); do
-		cu_key="$se.$sh.$cu"
-		if [ -z "${seen_cu[$cu_key]+x}" ]; then
-			seen_cu[$cu_key]=1
-			disable_cus+=("$cu_key")
+		# gfx10 disable_cu is WGP-granular and the 3rd field is the WGP index (0-4);
+		# values >4 are ignored. Emit the WGP index directly (NOT cu*2/cu*2+1, which
+		# the kernel reads as WGP 5-9 and silently ignores -> mask would be a no-op).
+		if [ -z "${seen_cu[$key]+x}" ]; then
+			seen_cu[$key]=1
+			disable_cus+=("$key")
 		fi
-	done
 done
 
 disable_csv="$(IFS=,; echo "${disable_cus[*]}")"
