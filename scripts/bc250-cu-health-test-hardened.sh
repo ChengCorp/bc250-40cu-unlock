@@ -39,12 +39,74 @@ ITERS="${BC250_HH_ITERS:-64}"
 VERIFY_TIMEOUT="${BC250_HH_VERIFY_TIMEOUT:-300}"   # seconds; healthy 26-CU run is ~15s
 REBOOT_DELAY="${BC250_HH_REBOOT_DELAY:-5}"
 
-# Candidate harvested WGPs: "SE SH WGP". 2 SE x 2 SH x {WGP3,WGP4} = 8.
-CANDIDATES=( "0 0 3" "0 0 4" "0 1 3" "0 1 4" "1 0 3" "1 0 4" "1 1 3" "1 1 4" )
+# Harvested (stock-disabled) WGPs to test, as "SE SH WGP". NOT hardcoded: derived
+# from THIS board's live stock CU map at `start` (the harvest layout differs per
+# die — e.g. one board harvests SE1/SH1 WGP1, another WGP3) and frozen in
+# $STATEDIR/candidates so every reboot in the campaign uses the same set.
+declare -a CANDIDATES=()
 
 die(){ echo "ERROR: $*" >&2; exit 1; }
 need_root(){ [ "$(id -u)" = 0 ] || die "must run as root"; }
 current_cu_count(){ dmesg 2>/dev/null | grep -o 'active_cu_number [0-9]*' | tail -1 | awk '{print $2}'; }
+
+# --- Derive harvested (stock-disabled) WGPs from the live CU bitmap -----------
+# Prints "SE SH WGP" for each fully-harvested WGP (both CUs off at stock), or
+# "HALF SE SH WGP" if a WGP has exactly one CU off (can't be WGP-masked). Reuses
+# the same libdrm query as cu_map.sh (AMDGPU_INFO_DEV_INFO = 0x16).
+detect_harvested_wgps(){
+	python3 - <<'PYEOF'
+import ctypes, struct, os, sys
+try:
+    libdrm = ctypes.CDLL("libdrm_amdgpu.so.1")
+    fd = os.open("/dev/dri/renderD128", os.O_RDWR)
+    dev = ctypes.c_void_p()
+    maj, mn = ctypes.c_uint32(), ctypes.c_uint32()
+    libdrm.amdgpu_device_initialize(fd, ctypes.byref(maj), ctypes.byref(mn), ctypes.byref(dev))
+    buf = (ctypes.c_uint8 * 1024)()
+    libdrm.amdgpu_query_info(dev, 0x16, 1024, ctypes.byref(buf))
+    raw = bytes(buf)
+    num_se = struct.unpack_from('<I', raw, 20)[0]
+    num_sh = struct.unpack_from('<I', raw, 24)[0]
+    for se in range(num_se):
+        for sh in range(num_sh):
+            bm = struct.unpack_from('<I', raw, 56 + (se * 4 + sh) * 4)[0]
+            for wgp in range(5):
+                c0 = 1 if bm & (1 << (2 * wgp)) else 0
+                c1 = 1 if bm & (1 << (2 * wgp + 1)) else 0
+                if c0 == 0 and c1 == 0:
+                    print(f"{se} {sh} {wgp}")
+                elif c0 != c1:
+                    print(f"HALF {se} {sh} {wgp}")
+    libdrm.amdgpu_device_deinitialize(dev)
+    os.close(fd)
+except Exception as e:
+    print(f"PYERR {e}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+}
+
+# Detect + validate this board's harvested set; populate the CANDIDATES array
+# (in memory). Fails closed unless exactly 8 clean WGP pairs (16 harvested CUs).
+compute_candidates(){
+	local raw; raw="$(detect_harvested_wgps)" || die "harvested-WGP detection failed (libdrm query). Boot clean/stock with amdgpu loaded first."
+	case "$raw" in
+		*HALF*) die $'a WGP is half-harvested (exactly one CU disabled) — WGP masking cannot represent it:\n'"$(echo "$raw" | grep HALF)" ;;
+	esac
+	CANDIDATES=()
+	local line
+	while read -r line; do [ -z "$line" ] && continue; CANDIDATES+=("$line"); done <<< "$raw"
+	[ "${#CANDIDATES[@]}" -eq 8 ] || die "expected 8 harvested WGPs (16 CUs); detected ${#CANDIDATES[@]}: ${CANDIDATES[*]:-none}. Boot clean/stock (24/40) first."
+}
+
+persist_candidates(){ : >"$STATEDIR/candidates"; local c; for c in "${CANDIDATES[@]}"; do printf '%s\n' "$c" >>"$STATEDIR/candidates"; done; }
+
+load_candidates(){
+	[ -f "$STATEDIR/candidates" ] || die "no persisted candidate set at $STATEDIR/candidates (was 'start' run on this board?)."
+	CANDIDATES=()
+	local line
+	while read -r line; do [ -z "$line" ] && continue; CANDIDATES+=("$line"); done <"$STATEDIR/candidates"
+	[ "${#CANDIDATES[@]}" -gt 0 ] || die "persisted candidate set is empty."
+}
 
 # disable_cu list for candidate index = every harvested WGP EXCEPT the candidate.
 disable_cu_for_index(){
@@ -144,7 +206,6 @@ next_reboot(){
 finish_test(){
 	rm -f "$CONF"
 	refresh_initramfs
-	remove_service
 	echo done >"$STATEDIR/phase"
 	local r="$STATEDIR/results.tsv"
 	local idx se sh wgp st rest
@@ -166,8 +227,17 @@ finish_test(){
 	echo "Install the mask (masks FAILED + ERROR harvested WGPs) with:"
 	echo "  sudo $MASK --results $r --install"
 	echo "Rebooting to SAFE stock (mode 0 / 24 CU) in ${REBOOT_DELAY}s..."
-	sleep "$REBOOT_DELAY"
-	reboot
+	# Schedule the reboot in a DETACHED transient unit BEFORE removing our own
+	# resume service: remove_service runs `systemctl daemon-reload`, which SIGTERMs
+	# this still-running ExecStart and would otherwise kill us before `reboot`
+	# (seen once: campaign finished + phase=done but the box stayed on the last
+	# test config because the final reboot never fired).
+	if command -v systemd-run >/dev/null 2>&1; then
+		systemd-run --collect --on-active="${REBOOT_DELAY}s" systemctl reboot >/dev/null 2>&1 || true
+	else
+		( sleep "$REBOOT_DELAY"; reboot ) >/dev/null 2>&1 &
+	fi
+	remove_service
 }
 
 preflight(){
@@ -182,13 +252,13 @@ preflight(){
 	command -v gcc >/dev/null 2>&1 || die "gcc missing"
 	# FAIL CLOSED: confirm clean stock via the DRM query (cu_map) — authoritative and
 	# not dependent on the dmesg ring buffer (which can scroll on a long-uptime box).
-	# Refuse to run unless we positively confirm 24/40 active AND every SH == ######....
-	# (WGP0,1,2 active; harvested = WGP3,4).
 	local cmap; cmap="$(timeout 20 "$(dirname "$(readlink -f "$0")")/cu_map.sh" --no-health 2>/dev/null || true)"
 	[ -n "$cmap" ] || die "could not read cu_map (GPU/renderD128 not ready?). Boot clean/stock (mode 0) first; refusing to run."
 	case "$cmap" in *"24/40 CUs active"*) ;; *) die $'not at stock 24/40 active CUs:\n'"$cmap"$'\nBoot clean/stock (mode 0) first; refusing to run.' ;; esac
-	local nonstock; nonstock="$(echo "$cmap" | grep -E '^SE[0-9] SH[0-9]:' | grep -vF '■■■■■■□□□□' || true)"
-	[ -z "$nonstock" ] || die $'harvest layout is NOT the assumed WGP0,1,2-active pattern:\n'"$nonstock"$'\nThis script assumes harvested = WGP3,4 per SH. Aborting.'
+	# Derive THIS board's harvested WGPs from the live stock map (layouts differ per
+	# die). compute_candidates fails closed unless it finds exactly 8 clean WGP pairs.
+	compute_candidates
+	echo "Detected harvested WGPs on this board (${#CANDIDATES[@]}): $(printf '%s; ' "${CANDIDATES[@]}")"
 }
 
 case "${1:-}" in
@@ -196,6 +266,7 @@ case "${1:-}" in
 		preflight
 		command -v grubby >/dev/null 2>&1 && grubby --set-default "/boot/vmlinuz-$KVER" >/dev/null 2>&1 || true
 		rm -rf "$STATEDIR"; mkdir -p "$STATEDIR/logs"
+		persist_candidates    # freeze this board's harvested set (preflight detected it)
 		printf '#idx\tse\tsh\twgp\tstatus\trc\tactive_cu\tstarted\tfinished\n' >"$STATEDIR/results.tsv"
 		echo running >"$STATEDIR/phase"
 		install_service
@@ -206,6 +277,7 @@ case "${1:-}" in
 		need_root
 		[ -x "$VERIFY" ] || die "verifier not executable: $VERIFY"
 		[ "$(cat "$STATEDIR/phase" 2>/dev/null)" = running ] || die "not running"
+		load_candidates    # restore this board's frozen harvested set
 		ci="$(cat "$STATEDIR/current_index" 2>/dev/null || echo 0)"
 		run_verify_for_index "$ci"
 		next=$((ci + 1))
